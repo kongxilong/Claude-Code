@@ -355,7 +355,7 @@ function isWithheldMaxOutputTokens(
 export type QueryParams = {
   messages: Message[]
   systemPrompt: SystemPrompt
-  userContext: { [k: string]: string }
+  userContext: { [k: string]: string }  // 这行代码是 TypeScript 中定义对象类型的语法，意思是：userContext 是一个对象，它的键（key）是字符串，值（value）也是字符串。
   systemContext: { [k: string]: string }
   canUseTool: CanUseToolFn
   toolUseContext: ToolUseContext
@@ -818,6 +818,10 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
     Number.isFinite：判断某个工具是否有“大小上限”；
     applyToolResultBudget：给没有独立上限的工具结果做统一瘦身；
     await：等瘦身完成，再拿结果继续往下走。
+    “这段代码体现了 Agent 架构中‘防御性编程’和‘冷热数据分离’的思想。
+面对工具输出不可控的问题，它没有选择让大模型去处理海量垃圾数据，而是在请求构建层（Request Builder）做了一层物理拦截。
+通过两级预算算法（单工具 50KB + 聚合 200KB），将超大数据落盘，只在上下文中保留 2KB 的 Preview 和文件路径。这样既保留了数据的可追溯性（模型可以通过 Read 工具去读落盘的文件），又极大地压缩了 Token 消耗。
+同时，通过 Number.isFinite 动态构建免死白名单，巧妙地规避了 Read 工具因落盘替换而引发的死循环问题，这是一个非常典型的边界条件处理（Edge Case Handling）。”
      */
     const persistReplacements =
       querySource.startsWith('agent:') ||
@@ -899,7 +903,15 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
       )
       messagesForQuery = collapseResult.messages
     }
-
+    /*
+    这行代码的作用是将基础系统提示词（systemPrompt）与动态的上下文信息（systemContext）进行拼接合并，最终组装成一条完整的、可直接发送给大模型的 System Prompt 消息对象。
+    部分	作用	类比理解
+    systemPrompt	基础系统提示词，即 Claude Code 的核心人设、工具使用规范、输出格式约束等静态文本	相当于"宪法"，定义 Agent 是谁、能做什么、不能做什么
+    systemContext	动态上下文信息，通常包含当前工作目录、Git 分支状态、操作系统信息、已加载的项目配置等运行时环境信息	相当于"现场简报"，告诉模型"你现在在什么环境下工作"
+    appendSystemContext(...)	将动态上下文追加拼接到基础提示词末尾，返回一个合并后的字符串	把"宪法"和"现场简报"装订成一本完整的操作手册
+    asSystemPrompt(...)	将拼接后的纯字符串包装成标准的 System Prompt 消息结构体（如 { role: 'system', content: '...' }），使其符合 Anthropic API 的消息格式要求	把操作手册套上标准信封，准备投递
+    fullSystemPrompt	最终产物：一条完整的、结构化的系统提示消息，后续会被放入 messages 数组的最前面发送给模型	最终发出的那封"带完整说明书的信件"
+    */
     const fullSystemPrompt = asSystemPrompt(
       appendSystemContext(systemPrompt, systemContext),
     )
@@ -2039,52 +2051,113 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
     // ▼▼▼ 阶段 7：工具执行期间的中断 / 防继续检查 ▼▼▼
     // We were aborted during tool calls
     if (toolUseContext.abortController.signal.aborted) {
+      // 进入"请求已被中止"分支
+      // 在 Claude Code 的 query 循环里，abortController.signal 是取消信号
+      // 如果用户按 Ctrl+C、前端取消、或者上游主动 abort，signal.aborted 会变成 true
+      // 这里表示：工具执行过程中，本轮请求已经被取消，需要走中断退出路径
+
       // chicago MCP: auto-unhide + lock release when aborted mid-tool-call.
       // This is the most likely Ctrl+C path for CU (e.g. slow screenshot).
       // Main thread only — see stopHooks.ts for the subagent rationale.
       if (feature('CHICAGO_MCP') && !toolUseContext.agentId) {
+        // 如果开启了 CHICAGO_MCP 特性开关，并且当前不是子 Agent
+        // CHICAGO_MCP 是 Claude Code 内部的一个 Computer Use 相关特性开关
+        // !toolUseContext.agentId 表示当前是主线程/主 Agent，不是 subagent
+        // 子 Agent 的清理逻辑在 stopHooks.ts 里单独处理，所以这里要排除
+
         try {
           const { cleanupComputerUseAfterTurn } = await import(
             './utils/computerUse/cleanup.js'
           )
+          // 动态导入 cleanup 模块，并调用 cleanupComputerUseAfterTurn
+          // 作用：在工具调用被中断时，自动释放 Computer Use 相关的锁、隐藏状态或屏幕控制资源
+          // 比如截图、鼠标控制、屏幕会话如果还没释放，这里会做兜底清理
+
           await cleanupComputerUseAfterTurn(toolUseContext)
+          // 传入当前 toolUseContext，让清理函数知道要清理哪一次工具调用的状态
         } catch {
           // Failures are silent — this is dogfooding cleanup, not critical path
+          // 清理失败不抛异常，也不影响主流程
+          // 因为这是实验性/内部兜底清理，不是关键路径
         }
       }
+
       // Skip the interruption message for submit-interrupts — the queued
       // user message that follows provides sufficient context.
       if (toolUseContext.abortController.signal.reason !== 'interrupt') {
+        // 如果中止原因不是 'interrupt'，才需要产出用户中断提示消息
+        // signal.reason 是 AbortSignal 上携带的中止原因
+        // 'interrupt' 通常表示用户主动提交中断，比如重新提交新指令
+        // 这种情况下，后面马上会有一条新的用户消息进入队列，所以不需要额外生成中断提示
+
         yield createUserInterruptionMessage({
           toolUse: true,
         })
+        // 产出一条"用户中断了工具执行"的消息
+        // 因为 query 是 async generator，yield 会把事件流式返回给上层
+        // toolUse: true 表示这次中断发生在工具执行阶段
       }
+
       // Check maxTurns before returning when aborted
       const nextTurnCountOnAbort = turnCount + 1
+      // 计算"如果继续下一轮"时的轮次计数
+      // 即使被中止，也要检查是否已经超出最大轮次限制
+
       if (maxTurns && nextTurnCountOnAbort > maxTurns) {
+        // 如果设置了 maxTurns，并且下一轮计数超过上限
+        // 说明这次中止同时也意味着轮次耗尽
+
         yield createAttachmentMessage({
           type: 'max_turns_reached',
           maxTurns,
           turnCount: nextTurnCountOnAbort,
         })
+        // 产出一条附件消息，告诉上层"已达到最大轮次"
+        // 这样 UI 或上层逻辑可以展示 max_turns_reached 提示
       }
+
       return { reason: 'aborted_tools' }
+      // 返回终端状态，表示本轮 query 因为"工具执行阶段被中止"而结束
+      // 上层 queryLoop 会根据这个 reason 决定是否继续下一轮，还是直接退出
     }
 
     // If a hook indicated to prevent continuation, stop here
     if (shouldPreventContinuation) {
+      // 如果前面工具结果中出现了 hook_stopped_continuation，说明 Hook 明确要求停止继续
+      // 比如 Skill Hook、Stop Hook 或 PostToolUse Hook 返回了"不要继续"信号
       return { reason: 'hook_stopped' }
+      // 返回 hook_stopped 终止原因，表示不是用户取消，而是 Hook 拦截了后续执行
     }
 
     if (tracking?.compacted) {
+      // 如果 tracking 存在，并且本轮已经执行过自动压缩 compacted === true
+      // tracking?.compacted 使用了可选链操作符：
+      // 如果 tracking 是 null 或 undefined，整个表达式直接返回 undefined，不会抛空指针异常
+      // 这在 Java 里需要写成 tracking != null && tracking.isCompacted()
+
       tracking.turnCounter++
+      // 自动压缩轮次计数器 +1
+      // 用于记录在当前 query 链中，已经发生了几次自动压缩
+
       logEvent('tengu_post_autocompact_turn', {
+        // 上报埋点事件，记录自动压缩后的轮次信息
+        // tengu_post_autocompact_turn 是内部事件名，用于监控和调试自动压缩效果
+
         turnId:
           tracking.turnId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        // 这里用了 TypeScript 的 as 类型断言
+        // 告诉编译器：turnId 可以安全地当作 AnalyticsMetadata 类型使用
+        // 这个超长类型名是一种"人工审计标记"，表示开发者已确认 turnId 不包含代码或文件路径
+        // 这是为了防止敏感数据通过埋点泄露出去
+        // Java 里没有这种编译期类型断言，只能靠运行时校验或注释约定
+
         turnCounter: tracking.turnCounter,
 
         queryChainId: queryChainIdForAnalytics,
+        // 当前 query 链的唯一 ID，用于把多轮对话关联起来
+
         queryDepth: queryTracking.depth,
+        // 当前 query 的递归/嵌套深度，用于监控是否出现异常深的调用链
       })
     }
 
@@ -2120,17 +2193,46 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
     // only; subagents never see the prompt stream.
     // eslint-disable-next-line custom-rules/require-tool-match-name -- ToolUseBlock.name has no aliases
     const sleepRan = toolUseBlocks.some(b => b.name === SLEEP_TOOL_NAME)
+    // 检查本轮是否执行过 Sleep 工具
+    // toolUseBlocks 是本轮所有工具调用的列表
+    // .some() 是数组方法：只要有一个元素满足条件就返回 true
+    // 如果本轮调用了 Sleep 工具，sleepRan 为 true
+    // Sleep 工具通常用于"等待一段时间再继续"，语义上表示"稍后再处理"
+
     const isMainThread =
       querySource.startsWith('repl_main_thread') || querySource === 'sdk'
+    // 判断当前是否为主线程/主 Agent
+    // querySource 标识本次 query 的来源
+    // 如果来源以 'repl_main_thread' 开头，或等于 'sdk'，则认为是主线程
+    // 主线程和子 Agent 在命令处理逻辑上有区别
+
     const currentAgentId = toolUseContext.agentId
+    // 获取当前 Agent 的 ID
+    // 如果是主线程，agentId 通常为 undefined 或 null
+    // 如果是子 Agent，agentId 是该子 Agent 的唯一标识
+
     const queuedCommandsSnapshot = getCommandsByMaxPriority(
       sleepRan ? 'later' : 'next',
     ).filter(cmd => {
+      // 从命令队列中按优先级取出一批待处理命令的快照
+      // 如果本轮执行了 Sleep 工具，取 'later'（稍后处理）的命令
+      // 否则取 'next'（下一个要处理）的命令
+      // 这里取的是快照，避免后续队列变化影响当前轮次
+
       if (isSlashCommand(cmd)) return false
+      // 过滤掉斜杠命令（如 /help、/clear 等）
+      // 斜杠命令由其他路径处理，不在这里注入
+
       if (isMainThread) return cmd.agentId === undefined
+      // 如果是主线程，只处理没有指定 agentId 的命令
+      // 也就是说主线程只处理"全局命令"，不抢子 Agent 的专属命令
+
       // Subagents only drain task-notifications addressed to them — never
       // user prompts, even if someone stamps an agentId on one.
       return cmd.mode === 'task-notification' && cmd.agentId === currentAgentId
+      // 子 Agent 只消费指向自己的 task-notification 类型命令
+      // 即使有人在用户 prompt 上错误地标记了 agentId，子 Agent 也不会处理
+      // 这样可以防止用户消息被错误地路由到子 Agent
     })
 
     // ▼▼▼ 阶段 8：附件注入（把排队消息/任务通知/记忆/技能建议塞进下一轮上下文）▼▼▼
@@ -2142,8 +2244,29 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
       [...messagesForQuery, ...assistantMessages, ...toolResults],
       querySource,
     )) {
+      // 调用 getAttachmentMessages 生成附件消息
+      // 这是一个 async generator，会流式产出多个附件
+      // 参数说明：
+      //   1. null — 第一个参数（此处未使用）
+      //   2. updatedToolUseContext — 更新后的工具执行上下文
+      //   3. null — 第三个参数（此处未使用）
+      //   4. queuedCommandsSnapshot — 上面过滤出的待处理命令快照
+      //   5. [...messagesForQuery, ...assistantMessages, ...toolResults]
+      //      — 当前对话的完整历史，用展开运算符拼接三个数组
+      //      messagesForQuery: 用户消息历史
+      //      assistantMessages: 助手回复历史
+      //      toolResults: 本轮工具执行结果
+      //   6. querySource — 查询来源标识
+
       yield attachment
+      // 将附件流式产出给调用方
+      // 附件可能包括：排队命令提示、任务通知、记忆片段、技能建议等
+      // yield 让上层能实时收到这些附件，比如在前端展示"有一条新通知"
+
       toolResults.push(attachment)
+      // 同时将附件追加到 toolResults 中
+      // 这样附件会被包含在下一轮发给模型的完整上下文中
+      // 模型就能看到这些通知/建议，并据此做出响应
     }
 
     // Memory prefetch consume: only if settled and not already consumed on
@@ -2153,30 +2276,79 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
     // iterations) filters out memories the model already Read/Wrote/Edited
     // — including in earlier iterations, which the per-iteration
     // toolUseBlocks array would miss.
+    /**
+     * ═══════════════════════════════════════════════════════════════
+     * 记忆预取（Memory Prefetch）的消费环节
+     *
+     * 背景：Agent 在后台提前发起了「记忆检索」异步任务（比如去用户的
+     * 长期记忆库里查相关内容），不让主流程干等。这个任务句柄就是
+     * pendingMemoryPrefetch，它带着一个 promise 慢慢在后台跑。
+     *
+     * 这里做的事：在本次迭代开始时检查——预取是否已经完成？
+     * 完成了、而且还没被消费过，就把记忆结果注入到当前上下文中。
+     * ═══════════════════════════════════════════════════════════════
+     */
     if (
-      pendingMemoryPrefetch &&
-      pendingMemoryPrefetch.settledAt !== null &&
-      pendingMemoryPrefetch.consumedOnIteration === -1
+      // 三个条件同时满足才消费，缺一不可：
+      pendingMemoryPrefetch &&                              // ① 存在预取任务（本轮确实发起过记忆检索）
+      pendingMemoryPrefetch.settledAt !== null &&           // ② 已结算完成（settledAt 被赋了时间戳；
+                                                            //    null 表示还在后台跑，不能提前消费）
+      pendingMemoryPrefetch.consumedOnIteration === -1      // ③ 从未被消费过（-1 是"未消费"哨兵值，
+                                                            //    防止同一段记忆在多轮循环里被重复注入）
     ) {
+      // 等 promise 出结果，并过滤掉重复的记忆附件：
+      // readFileState 记录了本会话已经读过哪些文件，
+      // 凡是和已读内容重复的记忆片段在这里被剔除，避免上下文重复浪费 token
       const memoryAttachments = filterDuplicateMemoryAttachments(
         await pendingMemoryPrefetch.promise,
         toolUseContext.readFileState,
       )
+
+      // 逐条把记忆附件包装成标准消息：
+      // 1) yield 给生成器外层 → 消息流入对话/事件流，模型能"看到"这段记忆
+      // 2) push 进 toolResults → 挂到本轮结果集合上，保证后续处理也能拿到
       for (const memAttachment of memoryAttachments) {
         const msg = createAttachmentMessage(memAttachment)
         yield msg
         toolResults.push(msg)
       }
+
+      // 打上"已消费"标记：记录这次消费发生在第几轮迭代
+      // （turnCount - 1：turnCount 在本轮已被自增，回退 1 对应真实迭代序号）
+      // 赋值后 consumedOnIteration !== -1，
+      // 上面的条件 ③ 就再也进不来，确保一段预取只消费一次
       pendingMemoryPrefetch.consumedOnIteration = turnCount - 1
     }
+
 
 
     // Inject prefetched skill discovery. collectSkillDiscoveryPrefetch emits
     // hidden_by_main_turn — true when the prefetch resolved before this point
     // (should be >98% at AKI@250ms / Haiku@573ms vs turn durations of 2-30s).
+    /**
+     * ═══════════════════════════════════════════════════════════════
+     * 第一部分：技能预取（Skill Prefetch）的消费环节
+     *
+     * 和上一段「记忆预取」完全同构的模式：早些时候在后台发起了
+     * 「技能发现检索」（查哪些 Skill 与当前对话相关），不让主流程
+     * 干等；走到这里时收割结果。
+     *
+     * 注意条件是 && 两个对象都要存在：
+     *   skillPrefetch        —— 负责执行检索的"收集器"（带收集方法）
+     *   pendingSkillPrefetch —— 本轮实际发起的预取任务句柄
+     * 两者缺一说明要么没装配收集器、要么本轮没发起预取，直接跳过。
+     * ═══════════════════════════════════════════════════════════════
+     */
     if (skillPrefetch && pendingSkillPrefetch) {
+      // 收割预取结果：collectSkillDiscoveryPrefetch 内部会 await
+      // 后台 promise，再按当前上下文筛选出"值得注入"的技能发现附件
+      // （比如命中了某个 Skill 的名称/描述，提示模型接下来可以调用它）
       const skillAttachments =
         await skillPrefetch.collectSkillDiscoveryPrefetch(pendingSkillPrefetch)
+
+      // 逐条包装成标准附件消息，双通道写出（与记忆附件同款套路）：
+      //   yield msg          → 实时流入事件流/UI，模型能"看到"
+      //   toolResults.push   → 进入本轮结果聚合，后续拼装上下文不丢
       for (const att of skillAttachments) {
         const msg = createAttachmentMessage(att)
         yield msg
@@ -2184,27 +2356,57 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
       }
     }
 
+    /**
+     * ═══════════════════════════════════════════════════════════════
+     * 第二部分：清理"已被消费"的命令队列条目
+     *
+     * 背景：用户/系统提交的命令（斜杠命令、@文件、后台任务通知等）
+     * 会先进队列。其中两类命令在前面已经被"转换成附件"消费掉了：
+     *   mode === 'prompt'            → 提示词命令已转成附件
+     *   mode === 'task-notification' → 后台任务通知已转成附件
+     * 既然内容已经进入上下文，队列里的原始条目就该删掉，
+     * 否则下轮迭代会重复处理、重复注入。
+     * ═══════════════════════════════════════════════════════════════
+     */
     // Remove only commands that were actually consumed as attachments.
     // Prompt and task-notification commands are converted to attachments above.
+    // ↑ 原注释点明"只删真正被消费过的"——其他 mode 的命令不在此列，
+    //   继续留在队列里等后续流程处理
     const consumedCommands = queuedCommandsSnapshot.filter(
       cmd => cmd.mode === 'prompt' || cmd.mode === 'task-notification',
     )
     if (consumedCommands.length > 0) {
       for (const cmd of consumedCommands) {
         if (cmd.uuid) {
+          // ① 记录已消费的 uuid：供上游对账/去重/防重放
           consumedCommandUuids.push(cmd.uuid)
+          // ② 触发生命周期回调：告知订阅方"该命令已开始被处理"
+          //    （lifecycle 事件链通常是 started → completed/failed）
           notifyCommandLifecycle(cmd.uuid, 'started')
         }
       }
+      // 快照收集完 uuid、触发完回调后，整批从真实队列移除
       removeFromQueue(consumedCommands)
     }
 
+    /**
+     * ═══════════════════════════════════════════════════════════════
+     * 第三部分：埋点（Instrumentation）
+     *
+     * 统计本轮 toolResults 里"文件被编辑"类附件的数量。
+     * edited_text_file 附件代表：某个文件刚被工具修改过、
+     * 其最新内容已作为附件注入上下文。
+     * 这个计数用于遥测/指标上报（如平均每轮编辑多少个文件），
+     * 不影响任何业务逻辑，属于纯观测代码。
+     * ═════════════════════════════════════════════════════════════════
+     */
     // Instrumentation: Track file change attachments after they're added
     const fileChangeAttachmentCount = count(
       toolResults,
       tr =>
         tr.type === 'attachment' && tr.attachment.type === 'edited_text_file',
     )
+
 
     logEvent('tengu_query_after_attachments', {
       totalToolResultsCount: toolResults.length,
@@ -2214,32 +2416,80 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
     })
 
     // Refresh tools between turns so newly-connected MCP servers become available
+    /**
+ * ═══════════════════════════════════════════════════════════════
+ * 第一部分：刷新工具列表（Refresh Tools）
+ *
+ * 工具集不是永远不变的——MCP 服务器可能中途连上/断开、
+ * 插件可能被启用/禁用。refreshTools 是一个可选的钩子函数，
+ * 在每轮递归前调用它拿到"最新工具清单"。
+ * ═══════════════════════════════════════════════════════════════
+ */
     if (updatedToolUseContext.options.refreshTools) {
+      // 调用钩子获取最新工具数组
       const refreshedTools = updatedToolUseContext.options.refreshTools()
+      // 引用相等检查（!==）：钩子返回同一个数组引用时什么都不做；
+      // 只有真的变了（新数组/新引用）才花代价重建 context 对象。
+      // 这让"没变化"路径几乎零开销。
       if (refreshedTools !== updatedToolUseContext.options.tools) {
         updatedToolUseContext = {
-          ...updatedToolUseContext,
+          ...updatedToolUseContext,          // 保留 context 其余字段
           options: {
-            ...updatedToolUseContext.options,
-            tools: refreshedTools,
+            ...updatedToolUseContext.options, // 保留 options 其余字段
+            tools: refreshedTools,            // 只替换工具清单
           },
         }
       }
     }
 
+    /**
+     * 第二部分：附加查询追踪对象
+     *
+     * 浅拷贝 context，把 queryTracking（本轮查询的追踪器：
+     * 记录耗时、token 用量、轮次等遥测数据）挂进去。
+     * 下游所有通过 updatedToolUseContext 拿 context 的代码
+     * 都能读写这个追踪器。
+     */
     const toolUseContextWithQueryTracking = {
       ...updatedToolUseContext,
       queryTracking,
     }
 
+    /**
+     * 第三部分：轮次计数推进
+     *
+     * "turn（轮）"的定义就在这条注释里：每次手上已有工具结果、
+     * 即将带着它们递归进入下一轮查询，就算一个 turn。
+     * 它不是"用户发言次数"，而是 Agent 内部的"思考→行动→观察"循环次数。
+     */
     // Each time we have tool results and are about to recurse, that's a turn
     const nextTurnCount = turnCount + 1
 
+    /**
+     * ═══════════════════════════════════════════════════════════════
+     * 第四部分：周期性任务摘要（供 `claude ps` 等外部观测）
+     *
+     * 场景：一个 Agent 跑了 10 分钟还没结束，用户敲 `claude ps`
+     * 想看"它到底在干嘛"。答案就来自这里周期性生成的任务摘要。
+     *
+     * 设计要点：
+     * - 在轮次中途（mid-turn）触发，而不是等回合结束——
+     *   长任务也能持续刷新"当前在做什么"
+     * - maybeGenerateTaskSummary 内部自己节流（maybe = 到点了才真的生成）
+     * - forkContextMessages 传入的是"截至当前的完整对话切片"：
+     *   历史消息 + 本轮助手输出 + 本轮工具结果
+     * ═══════════════════════════════════════════════════════════════
+     */
     // Periodic task summary for `claude ps` — fires mid-turn so a
     // long-running agent still refreshes what it's working on. Gated
     // only on !agentId so every top-level conversation (REPL, SDK, HFI,
     // remote) generates summaries; subagents/forks don't.
     if (feature('BG_SESSIONS')) {
+      // 两个条件：
+      // ① !agentId → 只在"顶层会话"生成（REPL 交互、SDK 调用、
+      //    HFI 后台任务、远程会话都算顶层）；subagent 和 fork 出来的
+      //    分身有 agentId，不生成——否则几十个子 Agent 会刷屏摘要
+      // ② shouldGenerateTaskSummary() → 距上次摘要已过阈值（时间/轮次）
       if (
         !toolUseContext.agentId &&
         taskSummaryModule!.shouldGenerateTaskSummary()
@@ -2250,23 +2500,35 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
           systemContext,
           toolUseContext,
           forkContextMessages: [
-            ...messagesForQuery,
-            ...assistantMessages,
-            ...toolResults,
+            ...messagesForQuery,   // 送入模型的历史消息
+            ...assistantMessages,  // 本轮助手的回复
+            ...toolResults,        // 本轮全部工具结果（含前两段注入的附件）
           ],
         })
       }
     }
 
+    /**
+     * ═══════════════════════════════════════════════════════════════
+     * 第五部分：最大轮次熔断（安全阀）
+     *
+     * 防止 Agent 陷入无限循环（比如工具一直失败一直重试）。
+     * 超限时不抛异常，而是优雅退出：
+     *   ① yield 一条 max_turns_reached 附件 → 用户在界面上能看到
+     *      "为什么停了"，下游也能据此渲染提示
+     *   ② return 终止生成器 → 结构化地告诉调用方终止原因和轮次数
+     * ═══════════════════════════════════════════════════════════════
+     */
     // Check if we've reached the max turns limit
     if (maxTurns && nextTurnCount > maxTurns) {
       yield createAttachmentMessage({
         type: 'max_turns_reached',
-        maxTurns,
-        turnCount: nextTurnCount,
+        maxTurns,                  // 配置的上限值（给 UI 展示用）
+        turnCount: nextTurnCount,  // 实际到达的轮次
       })
       return { reason: 'max_turns', turnCount: nextTurnCount }
     }
+
 
     // ▼▼▼ 阶段 9：装配下一轮的状态，continue 回到循环顶部 ▼▼▼
     // messages = 之前的历史 + 本轮模型的回复 + 本轮工具的结果

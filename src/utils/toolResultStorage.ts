@@ -138,9 +138,11 @@ export async function persistToolResult(
   content: NonNullable<ToolResultBlockParam['content']>,
   toolUseId: string,
 ): Promise<PersistedToolResult | PersistToolResultError> {
+  // 判断内容是否为 JSON 数组结构（多模态/多块内容），还是纯字符串
   const isJson = Array.isArray(content)
 
-  // Check for non-text content - we can only persist text blocks
+  // 检查是否包含非文本内容 —— 我们只能持久化纯文本块
+  // 如果包含图片、二进制等不可序列化内容，直接返回错误，放弃落盘
   if (isJson) {
     const hasNonTextContent = content.some(block => block.type !== 'text')
     if (hasNonTextContent) {
@@ -150,30 +152,44 @@ export async function persistToolResult(
     }
   }
 
+  // 确保 tool_results 目录存在（不存在则递归创建），类似 mkdir -p
   await ensureToolResultsDir()
+  
+  // 根据 toolUseId 和内容类型生成唯一的文件路径
+  // 例如：~/.claude/projects/.../tool_results/{toolUseId}.json 或 .txt
   const filepath = getToolResultPath(toolUseId, isJson)
+  
+  // 序列化内容：JSON 数组格式化为带缩进的美化字符串，纯字符串直接使用
   const contentStr = isJson ? jsonStringify(content, null, 2) : content
 
-  // tool_use_id is unique per invocation and content is deterministic for a
-  // given id, so skip if the file already exists. This prevents re-writing
-  // the same content on every API turn when microcompact replays the
-  // original messages. Use 'wx' instead of a stat-then-write race.
+  // tool_use_id 是每次调用的唯一标识，且对于给定 id 内容是确定性的，
+  // 因此如果文件已存在则跳过写入。这防止了在 microcompact 重放原始消息时，
+  // 每一轮 API 调用都重复写入相同内容。
+  // 使用 'wx' 标志（排他性创建）代替 stat-then-write，避免竞态条件（Race Condition）：
+  //   - 文件不存在：创建并写入
+  //   - 文件已存在：抛出 EEXIST 错误，由下方 catch 捕获处理
   try {
     await writeFile(filepath, contentStr, { encoding: 'utf-8', flag: 'wx' })
     logForDebugging(
       `Persisted tool result to ${filepath} (${formatFileSize(contentStr.length)})`,
     )
   } catch (error) {
+    // 如果不是“文件已存在”错误，说明是真正的 I/O 故障（如权限不足、磁盘满），
+    // 记录错误并返回文件系统错误信息
     if (getErrnoCode(error) !== 'EEXIST') {
       logError(toError(error))
       return { error: getFileSystemErrorMessage(toError(error)) }
     }
-    // EEXIST: already persisted on a prior turn, fall through to preview
+    // EEXIST：说明在之前的轮次中已经持久化过了，
+    // 不视为错误，直接 fall through 到下方生成预览的逻辑
   }
 
-  // Generate a preview
+  // 生成内容预览：截取前 PREVIEW_SIZE_BYTES（通常 2KB）作为预览片段
+  // hasMore 标记是否还有更多内容被截断
   const { preview, hasMore } = generatePreview(contentStr, PREVIEW_SIZE_BYTES)
 
+  // 返回持久化结果：包含文件路径、原始大小、是否 JSON、预览内容和截断标记
+  // 调用方会用这些信息构造替换文本（如 "Output too large... saved to: {filepath}. Preview: {preview}..."）
   return {
     filepath,
     originalSize: contentStr.length,
@@ -555,18 +571,32 @@ function buildToolNameMap(messages: Message[]): Map<string, string> {
  * Returns [] for messages with no eligible blocks.
  */
 function collectCandidatesFromMessage(message: Message): ToolResultCandidate[] {
+  // 安全守卫：只处理 user 类型消息，且 content 必须是数组结构
+  // （assistant 消息、纯文本 user 消息或异常结构直接跳过，返回空数组）
   if (message.type !== 'user' || !Array.isArray(message.message.content)) {
     return []
   }
+  
+  // 使用 flatMap 遍历 content 数组，将符合条件的 tool_result 块提取为候选者对象
+  // flatMap 的作用：既能映射转换，又能自动展平返回的数组（过滤掉返回 [] 的项）
   return message.message.content.flatMap(block => {
+    // 过滤条件1：非 tool_result 类型，或 content 为空（falsy），跳过
     if (block.type !== 'tool_result' || !block.content) return []
+    
+    // 过滤条件2：内容已经被压缩过（如已是“预览+路径”格式），跳过
+    // 防止对已落盘替换的内容进行二次压缩，保证幂等性
     if (isContentAlreadyCompacted(block.content)) return []
+    
+    // 过滤条件3：包含图片块（image block），跳过
+    // 图片数据不走文本压缩逻辑，由多模态通道单独处理
     if (hasImageBlock(block.content)) return []
+    
+    // 通过所有过滤条件，构造 ToolResultCandidate 候选者对象
     return [
       {
-        toolUseId: block.tool_use_id,
-        content: block.content,
-        size: contentSize(block.content),
+        toolUseId: block.tool_use_id,  // 关联的工具调用 ID，用于后续替换映射
+        content: block.content,        // 原始内容，供后续落盘和计算
+        size: contentSize(block.content), // 预计算内容大小（字节/字符数），供预算判断使用
       },
     ]
   })
@@ -600,39 +630,55 @@ function collectCandidatesFromMessage(message: Message): ToolResultCandidate[] {
 function collectCandidatesByMessage(
   messages: Message[],
 ): ToolResultCandidate[][] {
+  // 最终返回的分组结果：每个子数组代表一个“API 级别的消息组”
   const groups: ToolResultCandidate[][] = []
+  // 当前正在收集的工具结果候选者缓冲区
   let current: ToolResultCandidate[] = []
 
+  // 刷新缓冲区：如果当前组有内容，则将其推入结果集并重置
   const flush = () => {
     if (current.length > 0) groups.push(current)
     current = []
   }
 
-  // Track all assistant message.ids seen so far — same-ID fragments are
-  // merged by normalizeMessagesForAPI (messages.ts ~2126 walks back PAST
-  // different-ID assistants via `continue`), so any re-appearance of a
-  // previously-seen ID must NOT create a group boundary. Two scenarios:
-  //   • Consecutive: streamingToolExecution yields one AssistantMessage per
-  //     content_block_stop (same id); a fast tool drains between blocks;
-  //     abort/hook-stop leaves [asst(X), user(trA), asst(X), user(trB)].
-  //   • Interleaved: coordinator/teammate streams mix different responses
-  //     so [asst(X), user(trA), asst(Y), user(trB), asst(X), user(trC)].
-  // In both, normalizeMessagesForAPI merges the X fragments into one wire
-  // assistant, and their following tool_results merge into one wire user
-  // message — so the budget must see them as one group too.
+  // 追踪所有已见过的 assistant 消息 ID —— 相同 ID 的碎片会被
+  // normalizeMessagesForAPI 合并（messages.ts ~2126 会通过 `continue`
+  // 回溯越过不同 ID 的 assistant 消息），因此任何先前见过的 ID 的
+  // 再次出现都【不能】创建新的分组边界。两种典型场景：
+  //   • 连续型（Consecutive）：streamingToolExecution 在每个
+  //     content_block_stop 时产出一个 AssistantMessage（相同 id）；
+  //     快速工具在块之间执行完毕；abort/hook-stop 会留下
+  //     [asst(X), user(trA), asst(X), user(trB)] 的序列。
+  //   • 交错型（Interleaved）：coordinator/teammate 的流式输出混合了
+  //     不同响应，形成
+  //     [asst(X), user(trA), asst(Y), user(trB), asst(X), user(trC)]。
+  // 在这两种情况下，normalizeMessagesForAPI 都会将 X 的碎片合并为
+  // 一条 wire assistant 消息，其后续的 tool_results 也会合并为一条
+  // wire user 消息 —— 因此预算机制也必须将它们视为同一个组来处理。
   const seenAsstIds = new Set<string>()
+  
+  // 遍历所有消息，按 API  wire 格式的实际分组逻辑进行切分
   for (const message of messages) {
     if (message.type === 'user') {
+      // user 消息中包含 tool_result，提取其中的候选者加入当前组
       current.push(...collectCandidatesFromMessage(message))
     } else if (message.type === 'assistant') {
+      // 遇到 assistant 消息时，检查其 ID 是否首次出现
       if (!seenAsstIds.has(message.message.id)) {
+        // 首次出现的 assistant ID 意味着一个新的 API 消息组开始，
+        // 先将之前累积的候选者刷新到结果集中
         flush()
+        // 记录该 ID，后续相同 ID 的碎片不再触发 flush
         seenAsstIds.add(message.message.id)
       }
+      // 如果 ID 已见过（同 ID 碎片），则不 flush，
+      // 让后续的 user 消息中的 tool_result 继续追加到当前组
     }
-    // progress / attachment / system are filtered or merged by
-    // normalizeMessagesForAPI — they don't create wire boundaries.
+    // progress / attachment / system 类型的消息会被
+    // normalizeMessagesForAPI 过滤或合并 —— 它们不会创建 wire 边界，
+    // 因此这里直接跳过，不做任何处理。
   }
+  // 循环结束后，刷新最后一组中剩余的候选者
   flush()
 
   return groups
@@ -774,68 +820,73 @@ export async function enforceToolResultBudget(
   messages: Message[]
   newlyReplaced: ToolResultReplacementRecord[]
 }> {
+  // 1. 收集候选者：从所有消息中提取 tool_result 块，按 API 层级的消息分组
   const candidatesByMessage = collectCandidatesByMessage(messages)
+  
+  // 2. 构建工具名称映射表（仅当存在需要跳过的工具时才构建，优化性能）
   const nameByToolUseId =
     skipToolNames.size > 0 ? buildToolNameMap(messages) : undefined
+    
+  // 判断某个 tool_use_id 对应的工具是否在“免死白名单”中（如 Read 工具）
   const shouldSkip = (id: string): boolean =>
     nameByToolUseId !== undefined &&
     skipToolNames.has(nameByToolUseId.get(id) ?? '')
-  // Resolve once per call. A mid-session flag change only affects FRESH
-  // messages (prior decisions are frozen via seenIds/replacements), so
-  // prompt cache for already-seen content is preserved regardless.
+    
+  // 获取单条消息的预算上限（动态配置，默认约 50K 字符）
+  // 注释说明：中途修改 flag 只影响“新鲜”消息，已处理的决策通过 seenIds/replacements 冻结，从而保护 Prompt Cache
   const limit = getPerMessageBudgetLimit()
 
-  // Walk each API-level message group independently. For previously-processed messages
-  // (all IDs in seenIds) this just re-applies cached replacements. For the
-  // single new message this turn added, it runs the budget check.
+  // 替换映射表：toolUseId -> 替换后的内容（预览+路径）
   const replacementMap = new Map<string, string>()
+  // 需要持久化到磁盘的候选者列表
   const toPersist: ToolResultCandidate[] = []
-  let reappliedCount = 0
-  let messagesOverBudget = 0
+  let reappliedCount = 0 // 重新应用缓存替换的计数
+  let messagesOverBudget = 0 // 超出预算的消息计数
 
+  // 3. 遍历每个 API 级别的消息组
   for (const candidates of candidatesByMessage) {
+    // 核心状态机：将候选者分为三类
+    // mustReapply: 之前已替换过，必须重新应用缓存的替换内容（保证字节级一致，命中 Prompt Cache）
+    // frozen: 之前已见过但未替换，冻结不可替换（避免破坏已有缓存）
+    // fresh: 首次出现，可以进行新的替换决策
     const { mustReapply, frozen, fresh } = partitionByPriorDecision(
       candidates,
       state,
     )
 
-    // Re-apply: pure Map lookups. No file I/O, byte-identical, cannot fail.
+    // 重新应用：纯 Map 查找，无文件 I/O，字节级一致，不会失败
     mustReapply.forEach(c => replacementMap.set(c.toolUseId, c.replacement))
     reappliedCount += mustReapply.length
 
-    // Fresh means this is a new message. Check its per-message budget.
-    // (A previously-processed message has fresh.length === 0 because all
-    // its IDs were added to seenIds when first seen.)
+    // 如果没有 fresh 候选者，说明这条消息之前已处理过
     if (fresh.length === 0) {
-      // mustReapply/frozen are already in seenIds from their first pass —
-      // re-adding is a no-op but keeps the invariant explicit.
+      // 将 ID 加入 seenIds（幂等操作），保持状态不变
       candidates.forEach(c => state.seenIds.add(c.toolUseId))
       continue
     }
 
-    // Tools with maxResultSizeChars: Infinity (Read) — never persist.
-    // Mark as seen (frozen) so the decision sticks across turns. They don't
-    // count toward freshSize; if that lets the group slip under budget and
-    // the wire message is still large, that's the contract — Read's own
-    // maxTokens is the bound, not this wrapper.
+    // 处理“免死金牌”工具（如 Read，maxResultSizeChars: Infinity）
+    // 这些工具永远不会被持久化替换，直接标记为 seen（冻结）
+    // 它们不计入 freshSize；如果因此导致消息超限，那是契约的一部分——Read 自身的 maxTokens 才是边界
     const skipped = fresh.filter(c => shouldSkip(c.toolUseId))
     skipped.forEach(c => state.seenIds.add(c.toolUseId))
+    
+    // 过滤出真正有资格被替换的 fresh 候选者
     const eligible = fresh.filter(c => !shouldSkip(c.toolUseId))
 
+    // 计算当前消息的总大小 = 冻结部分大小 + 新鲜且可替换部分大小
     const frozenSize = frozen.reduce((sum, c) => sum + c.size, 0)
     const freshSize = eligible.reduce((sum, c) => sum + c.size, 0)
 
+    // 预算判断：如果总大小超过限制，则按大小降序选择最大的 fresh 结果进行替换，直到回到预算内
     const selected =
       frozenSize + freshSize > limit
         ? selectFreshToReplace(eligible, frozenSize, limit)
         : []
 
-    // Mark non-persisting candidates as seen NOW (synchronously). IDs
-    // selected for persist are marked seen AFTER the await, alongside
-    // replacements.set — keeps the pair atomic under observation so no
-    // concurrent reader (once subagents share state) ever sees X∈seenIds
-    // but X∉replacements, which would misclassify X as frozen and send
-    // full content while the main thread sends the preview → cache miss.
+    // 并发安全设计：同步标记“不需要持久化”的候选者为 seen
+    // 被选中持久化的 ID 将在 await 之后，与 replacements.set 原子性地标记为 seen
+    // 这样可以防止并发读取时出现 X∈seenIds 但 X∉replacements 的中间状态，避免误判为 frozen 导致发送完整内容而引发 Cache Miss
     const selectedIds = new Set(selected.map(c => c.toolUseId))
     candidates
       .filter(c => !selectedIds.has(c.toolUseId))
@@ -846,32 +897,40 @@ export async function enforceToolResultBudget(
     toPersist.push(...selected)
   }
 
+  // 如果没有任何替换和持久化操作，直接返回原消息
   if (replacementMap.size === 0 && toPersist.length === 0) {
     return { messages, newlyReplaced: [] }
   }
 
-  // Fresh: concurrent persist for all selected candidates across all
-  // messages. In practice toPersist comes from a single message per turn.
+  // 4. 并发执行持久化操作（写入磁盘文件）
+  // 实际上 toPersist 通常只来自单轮对话中的一条消息
   const freshReplacements = await Promise.all(
     toPersist.map(async c => [c, await buildReplacement(c)] as const),
   )
+  
   const newlyReplaced: ToolResultReplacementRecord[] = []
   let replacedSize = 0
+  
+  // 5. 处理持久化结果，更新状态和替换映射
   for (const [candidate, replacement] of freshReplacements) {
-    // Mark seen HERE, post-await, atomically with replacements.set for
-    // success cases. For persist failures (replacement === null) the ID
-    // is seen-but-unreplaced — the original content was sent to the
-    // model, so treating it as frozen going forward is correct.
+    // 持久化完成后，原子性地标记为 seen 并更新 replacements
+    // 如果持久化失败（replacement === null），ID 仍被标记为 seen 但无替换内容
+    // 此时原始内容已发送给模型，将其视为 frozen 是正确的
     state.seenIds.add(candidate.toolUseId)
     if (replacement === null) continue
+    
     replacedSize += candidate.size
     replacementMap.set(candidate.toolUseId, replacement.content)
     state.replacements.set(candidate.toolUseId, replacement.content)
+    
+    // 记录替换记录，用于后续持久化到数据库/本地存储
     newlyReplaced.push({
       kind: 'tool-result',
       toolUseId: candidate.toolUseId,
       replacement: replacement.content,
     })
+    
+    // 埋点日志：记录压缩前后的字节数和估算 Token 数
     logEvent('tengu_tool_result_persisted_message_budget', {
       originalSizeBytes: replacement.originalSize,
       persistedSizeBytes: replacement.content.length,
@@ -888,6 +947,7 @@ export async function enforceToolResultBudget(
     return { messages, newlyReplaced: [] }
   }
 
+  // 6. 输出调试日志和埋点
   if (newlyReplaced.length > 0) {
     logForDebugging(
       `Per-message budget: persisted ${newlyReplaced.length} tool results ` +
@@ -902,6 +962,7 @@ export async function enforceToolResultBudget(
     })
   }
 
+  // 7. 执行最终的内容替换，返回处理后的消息和新产生的替换记录
   return {
     messages: replaceToolResultContents(messages, replacementMap),
     newlyReplaced,

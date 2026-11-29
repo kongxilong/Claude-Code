@@ -271,53 +271,66 @@ export function calculateTokenWarningState(
   tokenUsage: number,
   model: string,
 ): {
-  percentLeft: number
-  isAboveWarningThreshold: boolean
-  isAboveErrorThreshold: boolean
-  isAboveAutoCompactThreshold: boolean
-  isAtBlockingLimit: boolean
+  percentLeft: number                // 剩余上下文百分比（0-100），用于 UI 进度条展示
+  isAboveWarningThreshold: boolean   // 是否超过「警告线」，UI 可显示黄色提示
+  isAboveErrorThreshold: boolean     // 是否超过「错误线」，UI 可显示红色提示
+  isAboveAutoCompactThreshold: boolean // 是否触发「自动压缩」条件
+  isAtBlockingLimit: boolean         // 是否触及「硬阻断线」，再发请求会直接失败
 } {
+  // 获取当前模型配置的自动压缩触发阈值（通常是 有效窗口 - 13k buffer）
   const autoCompactThreshold = getAutoCompactThreshold(model)
+  
   // 注意这里：自动压缩**关闭**时，百分比要按「有效窗口」算而不是按「压缩阈值」算。
   // 否则关掉自动压缩的用户会看到 percentLeft 变成负数或者莫名其妙的数字。
+  // 开启时：以压缩阈值为基准（因为到那个点就会自动压，不会真的撑到满）
+  // 关闭时：以完整有效窗口为基准（因为用户自己管，要看到真实余量）
   const threshold = isAutoCompactEnabled()
     ? autoCompactThreshold
     : getEffectiveContextWindowSize(model)
 
   // Math.max(0, ...) 兜底：tokenUsage 超过阈值时算出来是负的，
   // UI 显示「还剩 -5%」很怪，统一夹到 0。
+  // 公式：(阈值 - 已用) / 阈值 * 100，四舍五入取整
   const percentLeft = Math.max(
     0,
     Math.round(((threshold - tokenUsage) / threshold) * 100),
   )
 
+  // 警告线 = 阈值 - 警告缓冲（如 20k），提前预警"快满了"
   const warningThreshold = threshold - WARNING_THRESHOLD_BUFFER_TOKENS
+  // 错误线 = 阈值 - 错误缓冲（如 10k），更紧急的提示
   const errorThreshold = threshold - ERROR_THRESHOLD_BUFFER_TOKENS
 
+  // 判断当前用量是否越过上述两条线
   const isAboveWarningThreshold = tokenUsage >= warningThreshold
   const isAboveErrorThreshold = tokenUsage >= errorThreshold
 
   // 两个条件缺一不可：功能必须开着（&& 左边），且 token 确实超线（&& 右边）。
-  // 少了左边，关掉自动压缩的用户也会被判定为「该压了」。
+  // 少了左边，关掉自动压缩的用户也会被判定为「该压了」，导致意外触发压缩。
   const isAboveAutoCompactThreshold =
     isAutoCompactEnabled() && tokenUsage >= autoCompactThreshold
 
   // blocking limit = 「再不走就发不出请求了」的最后防线，用于**手动** /compact 之类场景，
   // 比自动压缩线（−13k）宽松得多（−3k），因为用户主动要求时应该尽量满足而不是拒绝。
+  // 即：自动压缩留 13k 余量保证压缩过程本身有空间跑，
+  //     手动压缩只留 3k 余量，让用户尽可能多用满上下文。
   const actualContextWindow = getEffectiveContextWindowSize(model)
   const defaultBlockingLimit =
     actualContextWindow - MANUAL_COMPACT_BUFFER_TOKENS
 
-  // Allow override for testing
+  // 允许通过环境变量覆盖阻断线，主要用于测试场景下模拟「快满了」的状态
+  // 例如：CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE=50000 可将阻断线设为 50k
   const blockingLimitOverride = process.env.CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE
   const parsedOverride = blockingLimitOverride
     ? parseInt(blockingLimitOverride, 10)
     : NaN
+  // 只有解析成功且为正数时才使用覆盖值，否则回退到默认计算值
   const blockingLimit =
     !isNaN(parsedOverride) && parsedOverride > 0
       ? parsedOverride
       : defaultBlockingLimit
 
+  // 最终判断：是否触及硬阻断线
   const isAtBlockingLimit = tokenUsage >= blockingLimit
 
   return {

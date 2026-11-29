@@ -741,14 +741,46 @@ export type TeamContextAttachment = {
  * TODO: Generate attachments when we create messages
  */
 export async function getAttachments(
+  // ===== 参数说明 =====
+  // input: 用户输入的原始文本，可能为 null（比如纯工具调用场景没有用户文本输入）
+  // TypeScript 联合类型 string | null 表示这个参数可以是 string 类型或 null 类型
+  // Java 里没有联合类型，通常用 @Nullable String 注解或 Optional<String> 表达可空性
+
   input: string | null,
+
+  // toolUseContext: 工具执行上下文，包含 agentId、abortController、options 等运行时信息
   toolUseContext: ToolUseContext,
+
+  // ideSelection: IDE（编辑器）中选中的代码片段，可能为 null
+  // 用于让模型知道用户在编辑器里高亮了哪段代码
   ideSelection: IDESelection | null,
+
+  // queuedCommands: 排队的命令数组，比如任务通知、后台任务结果等
   queuedCommands: QueuedCommand[],
+
+  // messages: 当前对话的历史消息列表
+  // ? 表示该参数是可选的，调用时可以省略，省略时值为 undefined
+  // Java 没有可选参数语法，需要用方法重载或 Optional 模拟
   messages?: Message[],
+
+  // querySource: 查询来源标识，如 'repl_main_thread'、'sdk' 等
+  // 同样用 ? 标记为可选参数
   querySource?: QuerySource,
+
+  // options: 配置项对象，内部有一个可选属性 skipSkillDiscovery
+  // ? 在参数名后面表示参数本身可选；? 在属性名后面表示属性可选
+  // 这是 TypeScript 独有的可选参数 + 可选属性的嵌套写法
   options?: { skipSkillDiscovery?: boolean },
 ): Promise<Attachment[]> {
+  // 返回类型 Promise<Attachment[]> 表示这是一个异步函数，
+  // 最终会 resolve 一个 Attachment 数组。Java 中对应 CompletableFuture<List<Attachment>>
+
+  // ===== 环境变量开关检查 =====
+  // isEnvTruthy 检查环境变量是否为"真值"（非空字符串、'true'、'1' 等）
+  // process.env 是 Node.js 的全局环境变量对象
+  // 如果设置了 CLAUDE_CODE_DISABLE_ATTACHMENTS 或 CLAUDE_CODE_SIMPLE，
+  // 则跳过完整的附件收集流程，只处理排队命令附件
+
   if (
     isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS) ||
     isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
@@ -757,21 +789,63 @@ export async function getAttachments(
     // getAttachmentMessages runs — returning [] here silently drops them.
     // Coworker runs with --bare and depends on task-notification for
     // mid-tool-call notifications from Local*Task/Remote*Task.
+    //
+    // 如果上面两个环境变量任一为真，直接返回排队命令的附件
+    // 这里不返回空数组 []，因为 removeFromQueue 会在 getAttachmentMessages 执行完后
+    // 无条件地出队这些命令——如果返回 []，这些命令就会被静默丢弃
+    // Coworker 用 --bare 模式运行时依赖 task-notification 来实现
+    // Local*Task/Remote*Task 的工具调用中间通知
     return getQueuedCommandAttachments(queuedCommands)
   }
 
   // This will slow down submissions
   // TODO: Compute attachments as the user types, not here (though we use this
   // function for slash command prompts too)
+  //
+  // 注释说：这会增加提交延迟
+  // TODO：应该在用户输入时就开始计算附件，而不是在这里才计算
+  //（虽然这个函数也被斜杠命令的 prompt 使用）
+
+  // ===== 创建中止控制器和超时 =====
+  // createAbortController() 创建一个 AbortController 用于取消异步操作
+  // AbortController/AbortSignal 是 Web API 的取消机制，Node.js 15+ 也支持
+  // Java 中没有原生等价物，通常用 CompletableFuture.cancel() 或 RxJava 的 Disposable.dispose() 模拟
+
   const abortController = createAbortController()
+
+  // setTimeout 设置一个 1000ms 的超时定时器
+  // 当超时发生时，调用 ac.abort() 中止所有等待这个 signal 的异步操作
+  // 注意 setTimeout 的回调签名：(ac) => ac.abort() 是箭头函数，ac 是定时器回调接收到的参数
+  // 这里把 abortController 传给 setTimeout，定时器回调接收它并调用 abort()
+  // Java 中没有 setTimeout 这种定时器语法，需要用 ScheduledExecutorService 模拟
+
   const timeoutId = setTimeout(ac => ac.abort(), 1000, abortController)
+
+  // 创建一个新的 context 对象，展开 toolUseContext 的所有属性，
+  // 然后用新的 abortController 覆盖原有的 abortController
+  // ... 是对象展开运算符，创建的是浅拷贝
+  // Java 中没有对象展开运算符，需要手动逐个赋值或用 BeanUtils.copyProperties
+
   const context = { ...toolUseContext, abortController }
+
+  // 判断当前是否为主线程（没有 agentId 就是主线程）
+  // ! 是逻辑非运算符，!undefined 为 true
+  // Java 中需要写成 toolUseContext.getAgentId() == null
 
   const isMainThread = !toolUseContext.agentId
 
-  // Attachments which are added in response to on user input
+  // ===== 用户输入附件（仅在 input 不为 null/undefined 时生成） =====
+  // 这是一个条件表达式：如果 input 为 truthy（非 null、非 undefined、非空字符串等），
+  // 则生成一个附件数组；否则返回空数组 []
+  // TypeScript 中任何非 null/undefined/0/''/false 的值都是 truthy
+
   const userInputAttachments = input
     ? [
+        // maybe 是一个包装函数，它会：
+        // 1. 给这个附件打上类型标签 'at_mentioned_files'
+        // 2. 异步调用回调函数获取实际附件
+        // 3. 捕获异常，返回 undefined 而不是抛错
+        // 这种模式让每个附件的获取失败不会导致整个流程崩溃
         maybe('at_mentioned_files', () =>
           processAtMentionedFiles(input, context),
         ),
@@ -798,6 +872,13 @@ export async function getAttachments(
         // but that content is NOT user intent and must not trigger discovery.
         // Without this gate, a 110KB SKILL.md fires ~3.3s of chunked AKI
         // queries on every skill invocation (session 13a9afae).
+        //
+        // 下面是技能发现（Skill Discovery）的 Conditional Spread（条件展开）：
+        // ...(condition ? [item] : [])  这种写法是 TypeScript/JS 特有的
+        // 如果 condition 为真，展开 [item] 数组（包含一个元素）
+        // 如果 condition 为假，展开 [] 空数组（不添加任何元素）
+        // Java 中没有这种语法，需要用 if 判断后 add 或不做操作
+
         ...(feature('EXPERIMENTAL_SKILL_SEARCH') &&
         skillSearchModules &&
         !options?.skipSkillDiscovery
@@ -813,19 +894,40 @@ export async function getAttachments(
           : []),
       ]
     : []
+  // 如果 input 为 falsy（null/undefined/空字符串），userInputAttachments 就是空数组 []
 
   // Process user input attachments first (includes @mentioned files)
   // This ensures files are added to nestedMemoryAttachmentTriggers before nested_memory processes them
+  //
+  // 先处理用户输入相关的附件（包括 @提及的文件）
+  // 这样可以确保文件在被添加到 nestedMemoryAttachmentTriggers 之后，
+  // nested_memory 处理时才能找到它们
+
+  // Promise.all 并行执行所有 userInputAttachments 中的异步任务
+  // 所有任务同时开始，谁先完成谁就 resolve，最终 Promise.all 返回一个结果数组
+  // 数组顺序与输入数组顺序一致（不依赖异步完成的先后顺序）
+  // Java 中对应 CompletableFuture.allOf() + Stream.map()
+
   const userAttachmentResults = await Promise.all(userInputAttachments)
 
+  // ===== 线程级附件（所有线程/Agent 都可用） =====
   // Thread-safe attachments available in sub-agents
   // NOTE: These must be created AFTER userInputAttachments completes to ensure
   // nestedMemoryAttachmentTriggers is populated before getNestedMemoryAttachments runs
+  //
+  // 注意：这些必须在 userInputAttachments 完成后才创建，
+  // 以确保 nestedMemoryAttachmentTriggers 在 getNestedMemoryAttachments 运行前已被填充
+
   const allThreadAttachments = [
     // queuedCommands is already agent-scoped by the drain gate in query.ts —
     // main thread gets agentId===undefined, subagents get their own agentId.
     // Must run for all threads or subagent notifications drain into the void
     // (removed from queue by removeFromQueue but never attached).
+    //
+    // queuedCommands 已经被 query.ts 中的 drain gate 按 agent 作用域过滤过了——
+    // 主线程拿到 agentId===undefined 的命令，子 Agent 拿到自己的 agentId 的命令。
+    // 所有线程都必须运行，否则子 Agent 的通知会丢失到虚空中
+    // （被 removeFromQueue 从队列移除但从未被附加到消息中）
     maybe('queued_commands', () => getQueuedCommandAttachments(queuedCommands)),
     maybe('date_change', () =>
       Promise.resolve(getDateChangeAttachments(messages)),
@@ -840,6 +942,9 @@ export async function getAttachments(
           toolUseContext.options.mainLoopModel,
           messages,
           {
+            // 三元运算符 ?: 是 JS/TS 独有的条件表达式
+            // 等价于 Java 的 if-else 表达式：
+            // String callSite = isMainThread ? "attachments_main" : "attachments_subagent";
             callSite: isMainThread
               ? 'attachments_main'
               : 'attachments_subagent',
@@ -861,6 +966,7 @@ export async function getAttachments(
         ),
       ),
     ),
+    // ===== Buddy 特性（条件展开） =====
     ...(feature('BUDDY')
       ? [
           maybe('companion_intro', () =>
@@ -868,18 +974,34 @@ export async function getAttachments(
           ),
         ]
       : []),
+
+    // ===== 变更文件附件 =====
     maybe('changed_files', () => getChangedFiles(context)),
+
+    // ===== 嵌套记忆附件 =====
     maybe('nested_memory', () => getNestedMemoryAttachments(context)),
+
     // relevant_memories moved to async prefetch (startRelevantMemoryPrefetch)
+    // 相关记忆已移至异步预取（startRelevantMemoryPrefetch）
+
     maybe('dynamic_skill', () => getDynamicSkillAttachments(context)),
     maybe('skill_listing', () => getSkillListingAttachments(context)),
+
     // Inter-turn skill discovery now runs via startSkillDiscoveryPrefetch
     // (query.ts, concurrent with the main turn). The blocking call that
     // previously lived here was the assistant_turn signal — 97% of those
     // Haiku calls found nothing in prod. Prefetch + await-at-collection
     // replaces it; see src/services/skillSearch/prefetch.ts.
+    //
+    // 轮间技能发现现在通过 startSkillDiscoveryPrefetch 运行
+    // （query.ts 中，与主轮次并发）。之前在这里的阻塞调用是 assistant_turn 信号——
+    // 生产中 97% 的 Haiku 调用什么都没找到。预取 + 收集时 await 替代了它；
+    // 见 src/services/skillSearch/prefetch.ts。
+
     maybe('plan_mode', () => getPlanModeAttachments(messages, toolUseContext)),
     maybe('plan_mode_exit', () => getPlanModeExitAttachment(toolUseContext)),
+
+    // ===== TRANSCRIPT_CLASSIFIER 特性（条件展开） =====
     ...(feature('TRANSCRIPT_CLASSIFIER')
       ? [
           maybe('auto_mode', () =>
@@ -890,17 +1012,31 @@ export async function getAttachments(
           ),
         ]
       : []),
+
+    // ===== 待办提醒 =====
     maybe('todo_reminders', () =>
+      // 三元运算符嵌套：根据 isTodoV2Enabled() 决定调用哪个版本
+      // 这种嵌套三元表达式在 TS 中很常见，但可读性较差
+      // Java 中也支持三元表达式，但通常建议用 if-else 提高可读性
       isTodoV2Enabled()
         ? getTaskReminderAttachments(messages, toolUseContext)
         : getTodoReminderAttachments(messages, toolUseContext),
     ),
+
+    // ===== Agent Swarms 特性（条件展开） =====
     ...(isAgentSwarmsEnabled()
       ? [
           // Skip teammate mailbox for the session_memory forked agent.
           // It shares AppState.teamContext with the leader, so isTeamLead resolves
           // true and it reads+marks-as-read the leader's DMs as ephemeral attachments,
           // silently stealing messages that should be delivered as permanent turns.
+          //
+          // 跳过 session_memory 分叉 agent 的队友邮箱。
+          // 它与 leader 共享 AppState.teamContext，所以 isTeamLead 解析为 true，
+          // 它会读取并将 leader 的私信标记为已读作为临时附件，
+          // 静默地偷走了应该作为永久轮次投递的消息。
+
+          // 嵌套条件展开：querySource === 'session_memory' 时跳过 teammate_mailbox
           ...(querySource === 'session_memory'
             ? []
             : [
@@ -913,12 +1049,18 @@ export async function getAttachments(
           ),
         ]
       : []),
+
+    // ===== Agent 待处理消息 =====
     maybe('agent_pending_messages', async () =>
       getAgentPendingMessageAttachments(toolUseContext),
     ),
+
+    // ===== 关键系统提醒 =====
     maybe('critical_system_reminder', () =>
       Promise.resolve(getCriticalSystemReminderAttachment(toolUseContext)),
     ),
+
+    // ===== COMPACTION_REMINDERS 特性（条件展开） =====
     ...(feature('COMPACTION_REMINDERS')
       ? [
           maybe('compaction_reminder', () =>
@@ -931,6 +1073,8 @@ export async function getAttachments(
           ),
         ]
       : []),
+
+    // ===== HISTORY_SNIP 特性（条件展开） =====
     ...(feature('HISTORY_SNIP')
       ? [
           maybe('context_efficiency', () =>
@@ -940,7 +1084,12 @@ export async function getAttachments(
       : []),
   ]
 
+  // ===== 主线程专属附件 =====
   // Attachments which are semantically only for the main conversation or don't have concurrency-safe implementations
+  //
+  // 语义上仅适用于主对话或不具备并发安全实现的附件
+  // 这些附件只能在主线程中运行，子 Agent 不获取这些附件
+
   const mainThreadAttachments = isMainThread
     ? [
         maybe('ide_selection', async () =>
@@ -986,20 +1135,46 @@ export async function getAttachments(
       ]
     : []
 
+  // ===== 并行处理所有附件 =====
   // Process thread and main thread attachments in parallel (no dependencies between them)
+  //
+  // 线程级附件和主线程附件之间没有依赖关系，可以并行处理
+  // Promise.all([Promise.all(...), Promise.all(...)]) 实现两层并行：
+  // 1. 外层 Promise.all 让 allThreadAttachments 和 mainThreadAttachments 同时开始
+  // 2. 内层 Promise.all 让每个数组内的所有附件获取任务同时开始
+
   const [threadAttachmentResults, mainThreadAttachmentResults] =
     await Promise.all([
       Promise.all(allThreadAttachments),
       Promise.all(mainThreadAttachments),
     ])
 
+  // 清除之前设置的超时定时器
+  // 因为所有附件都已经获取完成了，不需要再超时中止
+  // Java 中需要用 ScheduledExecutorService 的 schedule 返回 ScheduledFuture 然后 cancel()
+
   clearTimeout(timeoutId)
+
   // Defensive: a getter leaking [undefined] crashes .map(a => a.type) below.
+  //
+  // 防御性编程：某个 getter 可能泄漏出 [undefined]，会导致下面的 .map(a => a.type) 崩溃
+  // 所以这里做最终的 null/undefined 过滤
+
   return [
+    // ... 展开运算符：将三个数组展开合并为一个新数组
+    // .flat() 将嵌套数组展平一层（因为 maybe() 可能返回 [result] 或 []）
+    // 比如 userAttachmentResults 可能是 [[att1, att2], [att3]]，.flat() 后变成 [att1, att2, att3]
+    // Java 中没有展开运算符和 flat() 方法，需要用 Stream.flatMap() 模拟
+
     ...userAttachmentResults.flat(),
     ...threadAttachmentResults.flat(),
     ...mainThreadAttachmentResults.flat(),
-  ].filter(a => a !== undefined && a !== null)
+  ]
+  // .filter(a => a !== undefined && a !== null) 过滤掉所有 null 和 undefined 元素
+  // maybe() 函数在捕获异常时会返回 undefined，所以这里需要过滤掉
+  // TypeScript 的 !== 是严格不等于（同时比较值和类型），不同于 Java 的 !=（会做类型转换）
+  // 但在这里 undefined !== null 本身就是 true，所以用 != 也行
+  .filter(a => a !== undefined && a !== null)
 }
 
 async function maybe<A>(label: string, f: () => Promise<A[]>): Promise<A[]> {
@@ -2164,11 +2339,16 @@ export async function getChangedFiles(
  * Processes paths that need nested memory attachments and checks for nested CLAUDE.md files
  * Uses nestedMemoryAttachmentTriggers field from ToolUseContext
  */
+/**
+ * Processes paths that need nested memory attachments and checks for nested CLAUDE.md files
+ * Uses nestedMemoryAttachmentTriggers field from ToolUseContext
+ */
 async function getNestedMemoryAttachments(
   toolUseContext: ToolUseContext,
 ): Promise<Attachment[]> {
-  // Check triggers first — getAppState() waits for a React render cycle,
-  // and the common case is an empty trigger set.
+  // 先做“快速失败”检查：如果根本没有触发路径，就直接返回空数组
+  // 这里先不急着调用 getAppState()，因为 getAppState() 可能等待 React 渲染周期，
+  // 而绝大多数情况下 nestedMemoryAttachmentTriggers 是空的，所以提前 return 能避免不必要的开销
   if (
     !toolUseContext.nestedMemoryAttachmentTriggers ||
     toolUseContext.nestedMemoryAttachmentTriggers.size === 0
@@ -2176,20 +2356,33 @@ async function getNestedMemoryAttachments(
     return []
   }
 
+  // 获取当前应用状态，后续 getNestedMemoryAttachmentsForFile 可能会用到
   const appState = toolUseContext.getAppState()
+
+  // 收集所有嵌套记忆附件
   const attachments: Attachment[] = []
 
+  // 遍历所有需要处理的文件路径
+  // nestedMemoryAttachmentTriggers 是一个 Set<string>，所以可以用 for...of 遍历路径
   for (const filePath of toolUseContext.nestedMemoryAttachmentTriggers) {
+    // 针对单个文件路径，异步获取它对应的嵌套记忆附件
+    // 这里 await 会等待当前文件的嵌套附件解析完成，再处理下一个文件
+    // 如果希望多个文件并行处理，可以改成 Promise.all，但这里选择串行，可能是为了避免并发读取压力
     const nestedAttachments = await getNestedMemoryAttachmentsForFile(
       filePath,
       toolUseContext,
       appState,
     )
+
+    // 把当前文件产生的附件追加到总结果中
+    // ... 是数组展开运算符，相当于把 nestedAttachments 里的每个元素依次 push 进去
     attachments.push(...nestedAttachments)
   }
 
+  // 处理完成后，清空触发集合，避免同一批路径在下一次循环中被重复处理
   toolUseContext.nestedMemoryAttachmentTriggers.clear()
 
+  // 返回所有收集到的嵌套记忆附件
   return attachments
 }
 
@@ -2201,17 +2394,31 @@ async function getRelevantMemoryAttachments(
   signal: AbortSignal,
   alreadySurfaced: ReadonlySet<string>,
 ): Promise<Attachment[]> {
-  // If an agent is @-mentioned, search only its memory dir (isolation).
-  // Otherwise search the auto-memory dir.
+  // 第一步：决定去哪些记忆目录里检索
+  // 如果用户输入中 @ 了某个 agent，就只搜索该 agent 自己的记忆目录，实现隔离
+  // 否则，回退到默认的自动记忆目录
+
   const memoryDirs = extractAgentMentions(input).flatMap(mention => {
+    // 把 "agent-xxx" 形式的 mention 转成 agentType，例如 "agent-qa" -> "qa"
     const agentType = mention.replace('agent-', '')
+
+    // 在 agents 定义列表里查找对应的 agent
     const agentDef = agents.find(def => def.agentType === agentType)
+
+    // 如果找到了 agent，并且它配置了 memory 目录，就返回该目录
+    // 否则返回空数组，flatMap 会自动把这些空数组展平掉
     return agentDef?.memory
       ? [getAgentMemoryDir(agentType, agentDef.memory)]
       : []
   })
+
+  // 如果通过 @agent 找到了专属目录，就用这些目录；
+  // 否则回退到默认的自动记忆目录
   const dirs = memoryDirs.length > 0 ? memoryDirs : [getAutoMemPath()]
 
+  // 第二步：并行地在多个目录中检索相关记忆
+  // Promise.all 会让所有目录的检索并发执行，而不是串行等待
+  // 每个目录检索失败时，用 .catch(() => []) 降级为空数组，避免单个目录失败影响整体
   const allResults = await Promise.all(
     dirs.map(dir =>
       findRelevantMemories(
@@ -2223,21 +2430,29 @@ async function getRelevantMemoryAttachments(
       ).catch(() => []),
     ),
   )
-  // alreadySurfaced is filtered inside the selector so Sonnet spends its
-  // 5-slot budget on fresh candidates; readFileState catches files the
-  // model read via FileReadTool. The redundant alreadySurfaced check here
-  // is a belt-and-suspenders guard (multi-dir results may re-introduce a
-  // path the selector filtered in a different dir).
+
+  // 第三步：从所有目录的结果中筛选出最终要展示的记忆
+  // allResults 是二维数组，flat() 展平成一维
+  // 过滤掉两类已经出现过的文件：
+  //   1. readFileState.has(m.path)：模型已经通过 FileReadTool 读过的文件
+  //   2. alreadySurfaced.has(m.path)：之前轮次已经展示过的记忆路径
+  // 最后只取前 5 条，控制注入上下文的记忆数量
   const selected = allResults
     .flat()
     .filter(m => !readFileState.has(m.path) && !alreadySurfaced.has(m.path))
     .slice(0, 5)
 
+  // 第四步：真正读取这些记忆文件的内容
   const memories = await readMemoriesForSurfacing(selected, signal)
 
+  // 如果没有读到任何记忆，返回空数组
   if (memories.length === 0) {
     return []
   }
+
+  // 第五步：包装成统一的 attachment 格式返回
+  // type: 'relevant_memories' 表示这是一组“相关记忆”附件
+  // as const 让 TypeScript 把这个字符串推断为字面量类型，而不是宽泛的 string
   return [{ type: 'relevant_memories' as const, memories }]
 }
 
@@ -2935,15 +3150,39 @@ async function getLSPDiagnosticAttachments(
 }
 
 export async function* getAttachmentMessages(
+  // 这是一个 async generator 函数，会流式产出 AttachmentMessage
+  // 返回类型 AsyncGenerator<AttachmentMessage, void> 表示：
+  //   - 每次 yield 产出一个 AttachmentMessage
+  //   - 函数结束时不返回额外值（void）
+
   input: string | null,
+  // 用户输入的原始文本，可能为 null（比如纯工具调用场景）
+
   toolUseContext: ToolUseContext,
+  // 工具执行上下文，包含 agentId、abortController 等信息
+
   ideSelection: IDESelection | null,
+  // IDE 中选中的代码片段，可能为 null
+  // 用于让模型知道用户在编辑器里高亮了哪段代码
+
   queuedCommands: QueuedCommand[],
+  // 排队的命令列表，比如任务通知、后台任务结果等
+
   messages?: Message[],
+  // 可选参数：当前对话的历史消息
+  // ? 表示该参数可以省略，调用时可以不传
+
   querySource?: QuerySource,
+  // 可选参数：查询来源标识，如 'repl_main_thread'、'sdk' 等
+
   options?: { skipSkillDiscovery?: boolean },
+  // 可选参数：配置项
+  // skipSkillDiscovery 如果为 true，跳过技能发现流程
 ): AsyncGenerator<AttachmentMessage, void> {
   // TODO: Compute this upstream
+  // 注释说：这些附件应该在上游就计算好，而不是在这里再算一次
+  // 这是一个技术债标记，提醒后续重构
+
   const attachments = await getAttachments(
     input,
     toolUseContext,
@@ -2953,19 +3192,44 @@ export async function* getAttachmentMessages(
     querySource,
     options,
   )
+  // 调用 getAttachments 计算所有需要注入的附件
+  // 返回一个 Attachment 数组，可能包含：
+  //   - 排队命令的通知
+  //   - 任务完成的结果
+  //   - 记忆片段
+  //   - 技能建议
+  //   - 其他需要模型感知的上下文信息
+  // await 等待异步操作完成，拿到完整的附件列表
 
   if (attachments.length === 0) {
+    // 如果没有附件需要注入，直接返回
+    // 在 generator 函数中，return 不带值等价于结束迭代
     return
   }
 
   logEvent('tengu_attachments', {
+    // 上报埋点事件，记录本次注入了哪些类型的附件
+    // tengu_attachments 是内部事件名，用于监控附件注入的频率和类型分布
+
     attachment_types: attachments.map(
       _ => _.type,
     ) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    // 用 .map() 提取每个附件的 type 字段，组成类型数组
+    // _ 是箭头函数的参数占位符，表示"我不关心这个参数的名字，只用它的属性"
+    // 等价于 attachment => attachment.type
+    // as ... 是 TypeScript 类型断言，告诉编译器这个数组可以安全地作为埋点元数据使用
+    // 这个超长类型名是一种人工审计标记，表示已确认不包含代码或文件路径
   })
 
   for (const attachment of attachments) {
+    // 遍历所有附件，逐个处理
+    // for...of 是 JavaScript 的数组迭代语法
+    // 在 Java 里等价于 for (Attachment a : attachments) { ... }
+
     yield createAttachmentMessage(attachment)
+    // 把附件包装成 AttachmentMessage 并流式产出
+    // yield 让调用方能实时收到每一个附件，而不是等全部生成完才一次性返回
+    // createAttachmentMessage 负责把 Attachment 转成标准的消息格式
   }
 }
 

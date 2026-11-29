@@ -72,57 +72,74 @@ export type GenerateToolUseSummaryParams = {
  * @param params - Parameters including tools executed and their results
  * @returns A brief summary string, or null if generation fails
  */
+// 异步函数：根据本轮工具调用的输入输出，生成一段高层摘要
+// 返回 string | null：成功返回摘要文本，失败或无工具时返回 null
 export async function generateToolUseSummary({
-  tools,
-  signal,
-  isNonInteractiveSession,
-  lastAssistantText,
+  tools,           // 工具调用列表，每项包含 name、input、output
+  signal,          // AbortSignal，用于取消请求
+  isNonInteractiveSession,  // 是否是非交互式会话（如后台任务）
+  lastAssistantText,        // 助手最后一条文本消息，作为摘要的上下文
 }: GenerateToolUseSummaryParams): Promise<string | null> {
+  // 如果没有工具被调用，直接返回 null，无需生成摘要
   if (tools.length === 0) {
     return null
   }
 
   try {
     // Build a concise representation of what tools did
+    // 把每个工具调用格式化成简短的文本描述
     const toolSummaries = tools
       .map(tool => {
+        // 输入参数截断到 300 字符，避免超长 JSON 撑爆 prompt
         const inputStr = truncateJson(tool.input, 300)
+        // 输出结果同样截断到 300 字符
         const outputStr = truncateJson(tool.output, 300)
+        // 拼成固定格式的文本块
         return `Tool: ${tool.name}\nInput: ${inputStr}\nOutput: ${outputStr}`
       })
+      // 多个工具之间用空行分隔
       .join('\n\n')
 
+    // 如果有助手最后一条文本消息，取其前 200 字符作为"用户意图"前缀
+    // 这样 Haiku 能结合上下文理解这些工具调用是为了什么
     const contextPrefix = lastAssistantText
       ? `User's intent (from assistant's last message): ${lastAssistantText.slice(0, 200)}\n\n`
       : ''
 
+    // 调用轻量模型 Haiku 生成摘要
     const response = await queryHaiku({
+      // 系统提示词：定义摘要的格式和风格（如"用一句话概括工具执行结果"）
       systemPrompt: asSystemPrompt([TOOL_USE_SUMMARY_SYSTEM_PROMPT]),
+      // 用户提示词：上下文 + 工具执行详情 + "Label:" 触发模型输出
       userPrompt: `${contextPrefix}Tools completed:\n\n${toolSummaries}\n\nLabel:`,
-      signal,
+      signal,  // 传入取消信号，支持中途 abort
       options: {
-        querySource: 'tool_use_summary_generation',
-        enablePromptCaching: true,
-        agents: [],
-        isNonInteractiveSession,
-        hasAppendSystemPrompt: false,
-        mcpTools: [],
+        querySource: 'tool_use_summary_generation',  // 标记来源，用于监控和日志
+        enablePromptCaching: true,   // 开启 prompt 缓存，节省 token
+        agents: [],                  // 摘要生成不需要 Agent 能力
+        isNonInteractiveSession,     // 透传会话类型
+        hasAppendSystemPrompt: false, // 不追加默认系统提示词
+        mcpTools: [],                // 不需要 MCP 工具
       },
     })
 
+    // 从响应中提取所有文本块，拼接成完整字符串
     const summary = response.message.content
-      .filter(block => block.type === 'text')
-      .map(block => (block.type === 'text' ? block.text : ''))
-      .join('')
-      .trim()
+      .filter(block => block.type === 'text')  // 只保留文本块，过滤掉工具调用等
+      .map(block => (block.type === 'text' ? block.text : ''))  // 提取 text 字段
+      .join('')   // 拼接
+      .trim()     // 去除首尾空白
+
+    // 如果摘要为空字符串，返回 null；否则返回摘要文本
 
     return summary || null
   } catch (error) {
     // Log but don't fail - summaries are non-critical
+    // 摘要生成失败不影响主流程 —— 摘要是"锦上添花"的功能
     const err = toError(error)
     err.cause = { errorId: E_TOOL_USE_SUMMARY_GENERATION_FAILED }
-    logError(err)
-    return null
+    logError(err)  // 记录日志用于监控
+    return null    // 返回 null，上层会跳过摘要注入
   }
 }
 
