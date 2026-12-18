@@ -1145,10 +1145,15 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
 
     queryCheckpoint('query_api_loop_start')
     try {
+      // ═══ 外层重试循环：正常情况下只跑一遍；只有触发模型降级(fallback)时，
+//     才会把 attemptWithFallback 置回 true，用备用模型把整个请求重跑一遍 ═══
       while (attemptWithFallback) {
+        // 先复位重试标记：本轮默认不再重试，除非 catch 里再次触发 fallback
         attemptWithFallback = false
         try {
+          // 流式降级标记：模型输出到一半时若被服务端降级，onStreamingFallback 回调会把它置 true
           let streamingFallbackOccured = false
+          // 性能打点：记录「开始调用模型 API 流式接口」的时间戳
           queryCheckpoint('query_api_streaming_start')
           // ★★ 整个文件最核心的一行 ★★
           // deps.callModel(...) 返回一个异步生成器，每收到模型的一小块输出就产出一个 message。
@@ -1166,28 +1171,41 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
           //   ④ 收集 tool_use 块，有就置 needsFollowUp = true
           //   ⑤ 把流式执行器已完成的工具结果也 yield 出去
           for await (const message of deps.callModel({
+            // —— 以下是传给 callModel 的入参 ——
+            // messages：把用户上下文(环境信息、系统提醒等)拼到历史消息最前面，作为本次请求的完整对话
             messages: prependUserContext(messagesForQuery, userContext),
+            // systemPrompt：组装好的完整系统提示词（主提示词 + append 追加部分）
             systemPrompt: fullSystemPrompt,
             thinkingConfig: toolUseContext.options.thinkingConfig,
             tools: toolUseContext.options.tools,
+            // signal：中断信号。用户按 Esc / 会话取消时，通过这个 AbortSignal 立刻掐断模型请求
             signal: toolUseContext.abortController.signal,
             options: {
+              // options：模型调用的细粒度配置。
+              // getToolPermissionContext：每次现取最新的工具权限上下文（允许/禁止哪些工具），
+              // 用 getter 而不是快照，保证权限变更能实时生效
               async getToolPermissionContext() {
                 const appState = toolUseContext.getAppState()
                 return appState.toolPermissionContext
               },
+              // model：当前使用的模型；fallback 重试时这里已被换成备用模型
               model: currentModel,
+              // 条件展开：只有 fastMode 功能开关打开时，才把 fastMode 字段传进去
               ...(config.gates.fastModeEnabled && {
                 fastMode: appState.fastMode,
               }),
               toolChoice: undefined,
               isNonInteractiveSession:
                 toolUseContext.options.isNonInteractiveSession,
+              // fallbackModel：告诉底层「主力模型不可用时可以降级到谁」
               fallbackModel,
+              // 流式降级回调：底层在流中途切换模型时调用，这里只负责把标记置 true，
+              // 真正的清理动作在循环体开头的 if (streamingFallbackOccured) 里做
               onStreamingFallback: () => {
                 streamingFallbackOccured = true
               },
               querySource,
+              // agents / allowedAgentTypes：当前可用的子智能体定义及允许的类型白名单（供 AgentTool 派发用）
               agents: toolUseContext.options.agentDefinitions.activeAgents,
               allowedAgentTypes:
                 toolUseContext.options.agentDefinitions.allowedAgentTypes,
@@ -1195,16 +1213,20 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
                 !!toolUseContext.options.appendSystemPrompt,
               maxOutputTokensOverride,
               fetchOverride: dumpPromptsFetch,
+              // mcpTools：所有已连接 MCP 服务器提供的工具清单
+              // hasPendingMcpServers：是否还有 MCP 服务器在连接中（有的话工具集不完整，需告知模型）
               mcpTools: appState.mcp.tools,
               hasPendingMcpServers: appState.mcp.clients.some(
                 c => c.type === 'pending',
               ),
               queryTracking,
+              // effortValue：推理力度档位；advisorModel：顾问模型；skipCacheWrite：本次是否跳过 prompt cache 写入
               effortValue: appState.effortValue,
               advisorModel: appState.advisorModel,
               skipCacheWrite,
               agentId: toolUseContext.agentId,
               addNotification: toolUseContext.addNotification,
+              // taskBudget：任务级 token 预算（总量 + 剩余额度），有才传，用于限制整个任务的开销
               ...(params.taskBudget && {
                 taskBudget: {
                   total: params.taskBudget.total,
@@ -1215,6 +1237,9 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
               }),
             },
           })) {
+            // ── 循环体第①步：流式降级善后 ──
+            // 降级前主力模型已吐出的半截消息全部作废：不复用第一批 tool_calls，
+            // 否则要合并不同 id 的 assistant 消息、还会产生重复的 tool_results
             // We won't use the tool_calls from the first attempt
             // We could.. but then we'd have to merge assistant messages
             // with different ids and double up on full the tool_results
@@ -1222,6 +1247,8 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
               // Yield tombstones for orphaned messages so they're removed from UI and transcript.
               // These partial messages (especially thinking blocks) have invalid signatures
               // that would cause "thinking blocks cannot be modified" API errors.
+              // 给每条孤儿消息 yield 一个 tombstone(墓碑)，通知 UI 和 transcript 把它们删掉。
+              // 半截 thinking 块的签名是无效的，留着会触发 API 400（thinking blocks cannot be modified）
               for (const msg of assistantMessages) {
                 yield { type: 'tombstone' as const, message: msg }
               }
@@ -1231,6 +1258,7 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
                 queryDepth: queryTracking.depth,
               })
 
+              // 清空本轮攒下的所有累积状态：assistant 消息、工具结果、tool_use 块、追问标记
               assistantMessages.length = 0
               toolResults.length = 0
               toolUseBlocks.length = 0
@@ -1248,6 +1276,9 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
                 )
               }
             }
+            // ── 循环体第②步：克隆消息并回填 tool_use.input ──
+            // 对外 yield 的副本补齐派生字段（供 SDK 流输出 / transcript 序列化用）；
+            // 原始 message 一个字节都不改——它稍后要原样回传给 API，改了会破坏 prompt cache 的字节比对
             // Backfill tool_use inputs on a cloned message before yield so
             // SDK stream output and transcript serialization see legacy/derived
             // fields. The original `message` is left untouched for
@@ -1263,6 +1294,7 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
                   typeof block.input === 'object' &&
                   block.input !== null
                 ) {
+                  // 只处理 input 为对象的 tool_use 块：按名字找到工具定义，看它是否提供 backfillObservableInput 钩子
                   const tool = findToolByName(
                     toolUseContext.options.tools,
                     block.name,
@@ -1280,6 +1312,8 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
                     const addedFields = Object.keys(inputCopy).some(
                       k => !(k in originalInput),
                     )
+                    // 只有「新增了字段」才值得克隆；纯覆盖已有字段(如展开 file_path)不克隆，
+                    // 否则序列化结果变化会破坏恢复会话时 VCR 录制的哈希比对
                     if (addedFields) {
                       clonedContent ??= [...message.message.content]
                       clonedContent[i] = { ...block, input: inputCopy }
@@ -1287,6 +1321,7 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
                   }
                 }
               }
+              // 有任何块被回填过，就组装一个浅克隆的消息壳子用于对外 yield
               if (clonedContent) {
                 yieldMessage = {
                   ...message,
@@ -1294,6 +1329,10 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
                 }
               }
             }
+            // ── 循环体第③步：可恢复错误先「扣住」不外抛 ──
+            // prompt 超长 / 输出截断 / 媒体过大这类错误，先不 yield 给上层，
+            // 等后面的恢复机制(上下文折叠、反应式压缩、截断重试)确认能不能救回来；
+            // 但消息仍会 push 进 assistantMessages，供恢复检查逻辑找到它
             // Withhold recoverable errors (prompt-too-long, max-output-tokens)
             // until we know whether recovery (collapse drain / reactive
             // compact / truncation retry) can succeed. Still pushed to
@@ -1306,6 +1345,8 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
             // tree-shaking constraint), so the collapse check is nested
             // rather than composed.
             let withheld = false
+            // 两套压缩子系统各自独立判断是否扣留，任一命中即扣住；
+            // feature() 只能写在 if/三元条件里(bun 打包树摇约束)，所以折叠检查写成嵌套而非合并条件
             if (feature('CONTEXT_COLLAPSE')) {
               if (
                 contextCollapse?.isWithheldPromptTooLong(
@@ -1329,12 +1370,17 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
             if (isWithheldMaxOutputTokens(message)) {
               withheld = true
             }
+            // 没被扣留的消息才真正 yield 出去（UI 由此实现逐块流式渲染）
             if (!withheld) {
               yield yieldMessage
             }
             if (message.type === 'assistant') {
+              // ── 循环体第④步：收集 assistant 消息与 tool_use 块 ──
+              // 注意 push 的是原始 message（未回填的），保证回传 API 的字节不变
               assistantMessages.push(message)
 
+              // 过滤出本条消息里的 tool_use 块；只要出现工具调用，就标记 needsFollowUp=true，
+              // 外层主循环据此知道「执行完工具后还要再问一轮模型」
               const msgToolUseBlocks = message.message.content.filter(
                 content => content.type === 'tool_use',
               ) as ToolUseBlock[]
@@ -1347,6 +1393,7 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
                 streamingToolExecutor &&
                 !toolUseContext.abortController.signal.aborted
               ) {
+                // 流式工具执行：模型还在往下说，就把已收到的工具调用提前喂给执行器开跑（并行抢时间）
                 for (const toolBlock of msgToolUseBlocks) {
                   streamingToolExecutor.addTool(toolBlock, message)
                 }
@@ -1357,6 +1404,9 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
               streamingToolExecutor &&
               !toolUseContext.abortController.signal.aborted
             ) {
+              // ── 循环体第⑤步：收割已完成的工具结果 ──
+              // 执行器里谁先跑完就把谁的结果 yield 出去，同时规范化成 API 格式存入 toolResults，
+              // 供下一轮请求作为 user 消息(tool_result)回传
               for (const result of streamingToolExecutor.getCompletedResults()) {
                 if (result.message) {
                   yield result.message
@@ -1370,8 +1420,12 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
               }
             }
           }
+          // 性能打点：模型流式输出结束
           queryCheckpoint('query_api_streaming_end')
 
+          // ── 收尾：微压缩边界消息 ──
+          // 用 API 实际回报的「缓存删除 token 数」(而非客户端估算)来生成微压缩边界消息；
+          // 整块被 feature() 包住，外部构建会把相关字符串整体树摇掉
           // Yield deferred microcompact boundary message using actual API-reported
           // token deletion count instead of client-side estimates.
           // Entire block gated behind feature() so the excluded string
@@ -1381,6 +1435,7 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
             // The API field is cumulative/sticky across requests, so we
             // subtract the baseline captured before this request to get the delta.
             const usage = lastAssistant?.message.usage
+            // API 的该字段是跨请求累计值，减去本次请求前记下的基线，才得到本次真实删除量
             const cumulativeDeleted = usage
               ? ((usage as unknown as Record<string, number>)
                   .cache_deleted_input_tokens ?? 0)
@@ -1389,6 +1444,7 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
               0,
               cumulativeDeleted - pendingCacheEdits.baselineCacheDeletedTokens,
             )
+            // 确实删了 token 才 yield 边界消息，告知上层「这里发生过一次上下文微压缩」
             if (deletedTokens > 0) {
               yield createMicrocompactBoundaryMessage(
                 pendingCacheEdits.trigger,
@@ -1399,13 +1455,17 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
               )
             }
           }
+        // ═══ 异常处理：只拦截「降级触发」这一种错误，其余原样上抛 ═══
         } catch (innerError) {
           if (innerError instanceof FallbackTriggeredError && fallbackModel) {
             // Fallback was triggered - switch model and retry
+            // 确认是 FallbackTriggeredError 且配置了备用模型：切换模型，标记重试
             currentModel = fallbackModel
             attemptWithFallback = true
 
             // Clear assistant messages since we'll retry the entire request
+            // 整个请求要重跑，先给已有 tool_use 补上占位的 tool_result（API 要求成对出现），
+            // 然后清空全部累积状态，防止旧数据泄漏进重试轮
             yield* yieldMissingToolResultBlocks(
               assistantMessages,
               'Model fallback triggered',
@@ -1428,8 +1488,11 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
             }
 
             // Update tool use context with new model
+            // 同步更新工具上下文里的主循环模型，后续轮次也用备用模型
             toolUseContext.options.mainLoopModel = fallbackModel
 
+            // thinking 签名与模型绑定：把受保护模型的 thinking 块回放给不支持的备用模型会 400，
+            // 所以内部用户(ant)重试前先剥掉签名块，给备用模型一份干净历史
             // Thinking signatures are model-bound: replaying a protected-thinking
             // block (e.g. capybara) to an unprotected fallback (e.g. opus) 400s.
             // Strip before retry so the fallback model gets clean history.
@@ -1438,6 +1501,7 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
             }
 
             // Log the fallback event
+            // 埋点：记录降级事件（原模型、备用模型、入口、链路 id、深度）
             logEvent('tengu_model_fallback_triggered', {
               original_model:
                 innerError.originalModel as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1449,6 +1513,7 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
               queryDepth: queryTracking.depth,
             })
 
+            // 给用户一条 warning 级系统提示：「因原模型需求过高，已切换到备用模型」
             // Yield system message about fallback — use 'warning' level so
             // users see the notification without needing verbose mode
             yield createSystemMessage(
@@ -1456,8 +1521,10 @@ const budgetTracker = feature('TOKEN_BUDGET') ? createBudgetTracker() : null
               'warning',
             )
 
+            // 回到 while 顶部，用备用模型把整个请求完整重跑一遍（不是接着断点续传）
             continue
           }
+          // 不是降级错误（或没配备用模型）：原样抛给更外层处理
           throw innerError
         }
       }
